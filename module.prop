@@ -1,0 +1,7 @@
+id=a4_media_rm_compat
+name=A4 Media Reliability + RAM Guard
+version=1.7.0
+versionCode=10700
+author=CB / OpenAI-assisted
+updateJson=https://raw.githubusercontent.com/cbkii/A4-Media-Reliability-RAM-Guard/main/update.json
+description=Device-specific MStar media reliability policy plus lightweight RAM/ZRAM guard for Toshiba/Hisense A4 (xiaoyushan_emT). v1.7 makes persistent ZRAM sizing config-driven with verified recovery and global SELinux Enforcing.

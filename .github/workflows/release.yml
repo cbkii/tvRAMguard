@@ -1,0 +1,199 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Trusted branch to bump, tag, and publish"
+        required: true
+        type: string
+        default: "main"
+      increment:
+        description: "Release current version, or bump semantic version first"
+        required: true
+        type: choice
+        default: "current"
+        options: [current, patch, minor, major]
+      draft:
+        description: "Create a draft release"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Auto-bump, validate, tag, and publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+
+    steps:
+      - name: Checkout trusted release branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Verify release source
+        id: source
+        env:
+          SOURCE_BRANCH: ${{ inputs.branch }}
+        run: |
+          git check-ref-format --branch "$SOURCE_BRANCH" >/dev/null || {
+            echo "::error::Invalid branch name: $SOURCE_BRANCH"; exit 1;
+          }
+          REMOTE_SHA="$(git ls-remote --heads origin "refs/heads/${SOURCE_BRANCH}" | sed -n '1s/[[:space:]].*//p')"
+          LOCAL_SHA="$(git rev-parse HEAD)"
+          [ -n "$REMOTE_SHA" ] || { echo "::error::Release source must be an existing branch"; exit 1; }
+          [ "$LOCAL_SHA" = "$REMOTE_SHA" ] || { echo "::error::Checked-out source does not match origin/$SOURCE_BRANCH"; exit 1; }
+          git fetch --force --tags origin
+          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          echo "branch=$SOURCE_BRANCH" >> "$GITHUB_OUTPUT"
+          echo "base_sha=$LOCAL_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Install validation dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends busybox-static zip unzip python3
+
+      - name: Validate current source tree
+        run: bash tests/run.sh
+
+      - name: Plan release transaction
+        id: plan
+        env:
+          INCREMENT: ${{ inputs.increment }}
+        run: |
+          CURRENT="$(python3 tools/sync-version-metadata.py --current)"
+          MODULE_ID="$(sed -n 's/^id=//p' <<<"$CURRENT")"
+          CURRENT_VERSION="$(sed -n 's/^version=//p' <<<"$CURRENT")"
+          CURRENT_CODE="$(sed -n 's/^versionCode=//p' <<<"$CURRENT")"
+          CURRENT_SHA="$(git rev-parse HEAD)"
+
+          TAG_SHA="$(git rev-parse -q --verify "refs/tags/${CURRENT_CODE}^{commit}" 2>/dev/null || true)"
+          HAS_RELEASE=0
+          gh release view "$CURRENT_CODE" --repo "$GH_REPO" >/dev/null 2>&1 && HAS_RELEASE=1 || true
+
+          if [ -n "$TAG_SHA" ] && [ "$HAS_RELEASE" = 0 ]; then
+            [ "$TAG_SHA" = "$CURRENT_SHA" ] || { echo "::error::Unpublished tag $CURRENT_CODE points elsewhere"; exit 1; }
+            MODE=resume
+            VERSION="$CURRENT_VERSION"
+            VERSION_CODE="$CURRENT_CODE"
+          elif [ "$INCREMENT" = current ]; then
+            [ -z "$TAG_SHA" ] || { echo "::error::Current tag $CURRENT_CODE already exists; choose patch/minor/major if it is already published"; exit 1; }
+            [ "$HAS_RELEASE" = 0 ] || { echo "::error::Current release $CURRENT_CODE already exists; choose patch/minor/major"; exit 1; }
+            MODE=current
+            VERSION="$CURRENT_VERSION"
+            VERSION_CODE="$CURRENT_CODE"
+          else
+            if [ -n "$TAG_SHA" ] && [ "$HAS_RELEASE" = 1 ]; then
+              : # normal previously-published current version; bump below
+            elif [ -z "$TAG_SHA" ] && [ "$HAS_RELEASE" = 1 ]; then
+              echo "::error::Release $CURRENT_CODE exists without its tag"; exit 1
+            elif [ -n "$TAG_SHA" ] && [ "$HAS_RELEASE" = 0 ]; then
+              echo "::error::Inconsistent unpublished tag state"; exit 1
+            fi
+            NEXT="$(python3 tools/sync-version-metadata.py --next "$INCREMENT")"
+            VERSION="$(sed -n 's/^version=//p' <<<"$NEXT")"
+            VERSION_CODE="$(sed -n 's/^versionCode=//p' <<<"$NEXT")"
+            git rev-parse -q --verify "refs/tags/${VERSION_CODE}^{commit}" >/dev/null 2>&1 && { echo "::error::Tag $VERSION_CODE already exists"; exit 1; } || true
+            gh release view "$VERSION_CODE" --repo "$GH_REPO" >/dev/null 2>&1 && { echo "::error::Release $VERSION_CODE already exists"; exit 1; } || true
+            MODE=bump
+          fi
+          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
+          echo "module_id=$MODULE_ID" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+
+      - name: Apply and validate version increment
+        if: steps.plan.outputs.mode == 'bump'
+        run: |
+          python3 tools/sync-version-metadata.py --bump "${{ inputs.increment }}"
+          python3 tools/sync-version-metadata.py --check
+          git diff --check
+          bash tests/run.sh
+
+      - name: Create local release commit
+        id: commit
+        env:
+          RELEASE_MODE: ${{ steps.plan.outputs.mode }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          VERSION_CODE: ${{ steps.plan.outputs.version_code }}
+        run: |
+          if [ "$RELEASE_MODE" = bump ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add module.prop update.json a4-ram-guard.sh a4rg-daemon.sh customize.sh service.sh action.sh
+            git diff --cached --quiet && { echo "::error::No version changes staged"; exit 1; }
+            git commit -m "chore(release): bump module version to ${VERSION} (${VERSION_CODE})"
+          fi
+          git diff --quiet && git diff --cached --quiet || { echo "::error::Dirty tree after release commit"; git status --short; exit 1; }
+          echo "target_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Build and validate release ZIPs
+        run: |
+          MODULE_ID="${{ steps.plan.outputs.module_id }}"
+          VERSION="${{ steps.plan.outputs.version }}"
+          tools/build-release.sh dist/ "${MODULE_ID}-${VERSION}.zip" "${MODULE_ID}.zip"
+          tools/validate-zip.sh "dist/${MODULE_ID}-${VERSION}.zip"
+          tools/validate-zip.sh "dist/${MODULE_ID}.zip"
+          git diff --quiet && git diff --cached --quiet || { echo "::error::Packaging changed tracked files"; exit 1; }
+
+      - name: Push release tag (and release commit when bumped)
+        if: steps.plan.outputs.mode != 'resume'
+        env:
+          SOURCE_BRANCH: ${{ steps.source.outputs.branch }}
+          BASE_SHA: ${{ steps.source.outputs.base_sha }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          VERSION_CODE: ${{ steps.plan.outputs.version_code }}
+          TARGET_SHA: ${{ steps.commit.outputs.target_sha }}
+        run: |
+          REMOTE_SHA="$(git ls-remote --heads origin "refs/heads/${SOURCE_BRANCH}" | sed -n '1s/[[:space:]].*//p')"
+          [ "$REMOTE_SHA" = "$BASE_SHA" ] || { echo "::error::origin/$SOURCE_BRANCH moved during release validation"; exit 1; }
+          git tag -a "$VERSION_CODE" "$TARGET_SHA" -m "Release $VERSION ($VERSION_CODE)"
+          if [ "${{ steps.plan.outputs.mode }}" = bump ]; then
+            git push --atomic origin "HEAD:refs/heads/${SOURCE_BRANCH}" "refs/tags/${VERSION_CODE}"
+          else
+            git push origin "refs/tags/${VERSION_CODE}"
+          fi
+
+      - name: Publish GitHub release
+        env:
+          MODULE_ID: ${{ steps.plan.outputs.module_id }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          VERSION_CODE: ${{ steps.plan.outputs.version_code }}
+          TARGET_SHA: ${{ steps.commit.outputs.target_sha }}
+          DRAFT: ${{ inputs.draft }}
+        run: |
+          TAG_SHA="$(git rev-parse -q --verify "refs/tags/${VERSION_CODE}^{commit}" 2>/dev/null || true)"
+          [ "$TAG_SHA" = "$TARGET_SHA" ] || { echo "::error::Tag target mismatch"; exit 1; }
+          args=(release create "$VERSION_CODE" --repo "$GH_REPO" --verify-tag --title "$VERSION" --generate-notes)
+          [ "$DRAFT" = true ] && args+=(--draft)
+          gh "${args[@]}" \
+            "dist/${MODULE_ID}-${VERSION}.zip" \
+            "dist/${MODULE_ID}.zip" \
+            dist/sha256sum.txt \
+            dist/build-info.txt \
+            update.json
+
+      - name: Summarize release
+        run: |
+          {
+            echo '## Release complete'
+            echo
+            echo '- Mode: `${{ steps.plan.outputs.mode }}`'
+            echo '- Version: `${{ steps.plan.outputs.version }}`'
+            echo '- Tag/versionCode: `${{ steps.plan.outputs.version_code }}`'
+            echo '- Commit: `${{ steps.commit.outputs.target_sha }}`'
+          } >> "$GITHUB_STEP_SUMMARY"

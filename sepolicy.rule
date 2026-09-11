@@ -1,0 +1,14 @@
+# A4 MStar reliable media compatibility profile
+# Global SELinux remains Enforcing.
+# Only mt_mtk_rm is domain-permissive.
+
+permissive mt_mtk_rm
+
+allow mt_mtk_rm mt_mtk_rm capability sys_ptrace
+allow mt_mtk_rm third_rw_file dir search
+allow mediacodec third_rw_file dir search
+allow hal_tv_mtkrm_default third_rw_file dir search
+
+allow untrusted_app mstar_mma_device chr_file open
+allow untrusted_app shm_device dir search
+allow untrusted_app net_dns_prop file { getattr open }
