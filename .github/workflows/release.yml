@@ -161,6 +161,9 @@ jobs:
         run: |
           REMOTE_SHA="$(git ls-remote --heads origin "refs/heads/${SOURCE_BRANCH}" | sed -n '1s/[[:space:]].*//p')"
           [ "$REMOTE_SHA" = "$BASE_SHA" ] || { echo "::error::origin/$SOURCE_BRANCH moved during release validation"; exit 1; }
+          # Annotated tags require an identity even when 'current' mode creates no release commit.
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -a "$VERSION_CODE" "$TARGET_SHA" -m "Release $VERSION ($VERSION_CODE)"
           if [ "${{ steps.plan.outputs.mode }}" = bump ]; then
             git push --atomic origin "HEAD:refs/heads/${SOURCE_BRANCH}" "refs/tags/${VERSION_CODE}"

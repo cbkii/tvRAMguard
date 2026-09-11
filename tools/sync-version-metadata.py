@@ -6,6 +6,8 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+REPO_SLUG = "cbkii/tvRAMguard"
+UPDATE_JSON_URL = f"https://raw.githubusercontent.com/{REPO_SLUG}/main/update.json"
 
 
 def parse(v: str):
@@ -26,7 +28,8 @@ def read_prop():
     vals = {}
     for line in (ROOT / "module.prop").read_text().splitlines():
         if "=" in line and not line.lstrip().startswith("#"):
-            k, v = line.split("=", 1); vals[k.strip()] = v.strip()
+            k, v = line.split("=", 1)
+            vals[k.strip()] = v.strip()
     return vals
 
 
@@ -42,19 +45,28 @@ def current():
 
 def next_version(v: str, part: str):
     major, minor, patch = parse(v)
-    if part == "major": major, minor, patch = major + 1, 0, 0
-    elif part == "minor": minor, patch = minor + 1, 0
-    elif part == "patch": patch += 1
-    else: raise SystemExit("increment must be patch, minor or major")
-    if patch > 99: minor, patch = minor + 1, 0
-    if minor > 99: major, minor = major + 1, 0
+    if part == "major":
+        major, minor, patch = major + 1, 0, 0
+    elif part == "minor":
+        minor, patch = minor + 1, 0
+    elif part == "patch":
+        patch += 1
+    else:
+        raise SystemExit("increment must be patch, minor or major")
+    if patch > 99:
+        minor, patch = minor + 1, 0
+    if minor > 99:
+        major, minor = major + 1, 0
     return f"{major}.{minor}.{patch}"
 
 
 def replace_line(path: pathlib.Path, key: str, value: str):
     text = path.read_text()
-    new, n = re.subn(rf"^{re.escape(key)}=.*$", f"{key}={value}", text, count=1, flags=re.M)
-    if n != 1: raise SystemExit(f"could not update {key} in {path}")
+    new, n = re.subn(
+        rf"^{re.escape(key)}=.*$", f"{key}={value}", text, count=1, flags=re.M
+    )
+    if n != 1:
+        raise SystemExit(f"could not update {key} in {path}")
     path.write_text(new)
 
 
@@ -66,24 +78,42 @@ def set_version(v: str):
     data = json.loads((ROOT / "update.json").read_text())
     data["version"] = v
     data["versionCode"] = c
-    data["zipUrl"] = f"https://github.com/cbkii/A4-Media-Reliability-RAM-Guard/releases/download/{c}/a4_media_rm_compat-{v}.zip"
-    data["changelog"] = f"https://github.com/cbkii/A4-Media-Reliability-RAM-Guard/releases/tag/{c}"
+    data["zipUrl"] = (
+        f"https://github.com/{REPO_SLUG}/releases/download/{c}/"
+        f"a4_media_rm_compat-{v}.zip"
+    )
+    data["changelog"] = f"https://github.com/{REPO_SLUG}/releases/tag/{c}"
     (ROOT / "update.json").write_text(json.dumps(data, indent=2) + "\n")
 
     for name in ["a4-ram-guard.sh", "a4rg-daemon.sh"]:
-        p = ROOT / name; text = p.read_text()
-        text, n = re.subn(r'^VERSION="[0-9]+\.[0-9]+\.[0-9]+"$', f'VERSION="{v}"', text, count=1, flags=re.M)
-        if n != 1: raise SystemExit(f"could not update VERSION in {name}")
+        p = ROOT / name
+        text = p.read_text()
+        text, n = re.subn(
+            r'^VERSION="[0-9]+\.[0-9]+\.[0-9]+"$',
+            f'VERSION="{v}"',
+            text,
+            count=1,
+            flags=re.M,
+        )
+        if n != 1:
+            raise SystemExit(f"could not update VERSION in {name}")
         p.write_text(text)
 
     for name in ["customize.sh", "service.sh", "action.sh"]:
-        p = ROOT / name; text = p.read_text()
+        p = ROOT / name
+        text = p.read_text()
         if name == "action.sh":
-            text = re.sub(r'(?<=RAM Guard )v?[0-9]+\.[0-9]+\.[0-9]+', f"v{v}", text)
+            text = re.sub(
+                r'(?<=RAM Guard )v?[0-9]+\.[0-9]+\.[0-9]+', f"v{v}", text
+            )
         else:
             text = re.sub(r'v[0-9]+\.[0-9]+\.[0-9]+', f"v{v}", text)
         if name == "service.sh":
-            text = re.sub(r'echo "version=[0-9]+\.[0-9]+\.[0-9]+"', f'echo "version={v}"', text)
+            text = re.sub(
+                r'echo "version=[0-9]+\.[0-9]+\.[0-9]+"',
+                f'echo "version={v}"',
+                text,
+            )
         p.write_text(text)
 
     return c
@@ -91,9 +121,31 @@ def set_version(v: str):
 
 def check():
     mid, v, c = current()
+    prop = read_prop()
+    if prop.get("updateJson") != UPDATE_JSON_URL:
+        raise SystemExit(
+            "module.prop updateJson does not point to this repository: "
+            f"{prop.get('updateJson')!r} != {UPDATE_JSON_URL!r}"
+        )
+
     data = json.loads((ROOT / "update.json").read_text())
+    expected_zip = (
+        f"https://github.com/{REPO_SLUG}/releases/download/{c}/"
+        f"{mid}-{v}.zip"
+    )
+    expected_changelog = f"https://github.com/{REPO_SLUG}/releases/tag/{c}"
     if data.get("version") != v or data.get("versionCode") != c:
         raise SystemExit("update.json does not match module.prop")
+    if data.get("zipUrl") != expected_zip:
+        raise SystemExit(
+            f"update.json zipUrl mismatch: {data.get('zipUrl')!r} != {expected_zip!r}"
+        )
+    if data.get("changelog") != expected_changelog:
+        raise SystemExit(
+            "update.json changelog mismatch: "
+            f"{data.get('changelog')!r} != {expected_changelog!r}"
+        )
+
     for name in ["a4-ram-guard.sh", "a4rg-daemon.sh"]:
         text = (ROOT / name).read_text()
         if not re.search(rf'^VERSION="{re.escape(v)}"$', text, re.M):
@@ -107,15 +159,26 @@ def check():
 def main():
     args = sys.argv[1:]
     if args == ["--check"] or args == ["--current"]:
-        check(); return
+        check()
+        return
     mid, v, c = current()
     if len(args) == 2 and args[0] == "--next":
-        nv = next_version(v, args[1]); print(f"id={mid}\nversion={nv}\nversionCode={code(nv)}"); return
+        nv = next_version(v, args[1])
+        print(f"id={mid}\nversion={nv}\nversionCode={code(nv)}")
+        return
     if len(args) == 2 and args[0] == "--bump":
-        nv = next_version(v, args[1]); nc = set_version(nv); print(f"id={mid}\nversion={nv}\nversionCode={nc}"); return
+        nv = next_version(v, args[1])
+        nc = set_version(nv)
+        print(f"id={mid}\nversion={nv}\nversionCode={nc}")
+        return
     if len(args) == 1 and VERSION_RE.fullmatch(args[0]):
-        nc = set_version(args[0]); print(f"version={args[0]}\nversionCode={nc}"); return
-    raise SystemExit("usage: sync-version-metadata.py --check|--current|--next PART|--bump PART|VERSION")
+        nc = set_version(args[0])
+        print(f"version={args[0]}\nversionCode={nc}")
+        return
+    raise SystemExit(
+        "usage: sync-version-metadata.py --check|--current|--next PART|--bump PART|VERSION"
+    )
+
 
 if __name__ == '__main__':
     main()
