@@ -1393,8 +1393,20 @@ configure_zram() {
     [ -n "$_cz_dev" ] && [ -n "$_cz_sys" ] && is_uint "$_cz_bytes" && [ "$_cz_bytes" -gt 0 ] 2>/dev/null || return 1
     [ -e "$_cz_dev" ] || return 1
     [ -w "$_cz_sys/reset" ] && [ -w "$_cz_sys/disksize" ] || return 1
-    printf '1\n' > "$_cz_sys/reset" 2>/dev/null || return 1
-    if [ -n "$_cz_algo" ]; then
+    # Boot-time openers can briefly hold zram0 so reset returns EBUSY; retry up to 10 s. If it stays busy and the
+    # deactivated device already has the wanted size (a rollback after a failed reset), re-enable it unchanged.
+    _cz_n=0; _cz_keep=0
+    until printf '1\n' > "$_cz_sys/reset" 2>/dev/null; do
+        _cz_n=$((_cz_n + 1))
+        if [ "$_cz_n" -ge 10 ]; then
+            _cz_rb=""; IFS= read -r _cz_rb < "$_cz_sys/disksize" 2>/dev/null || true
+            [ "$_cz_rb" = "$_cz_bytes" ] || { say "zram: reset still busy after ${_cz_n} tries" >&2; return 1; }
+            say "zram: reset busy; re-enabling unchanged ${_cz_bytes}-byte device" >&2; _cz_keep=1; break
+        fi
+        sleep 1
+    done
+    [ "$_cz_n" -eq 0 ] || [ "$_cz_keep" = 1 ] || say "zram: reset succeeded after ${_cz_n} busy retries" >&2
+    if [ -n "$_cz_algo" ] && [ "$_cz_keep" != 1 ]; then
         [ -w "$_cz_sys/comp_algorithm" ] || return 1
         algo_supported "$_cz_algo" "$_cz_sys" || return 1
         printf '%s\n' "$_cz_algo" > "$_cz_sys/comp_algorithm" 2>/dev/null || return 1
@@ -1405,7 +1417,7 @@ configure_zram() {
         [ -w "$_cz_sys/queue/read_ahead_kb" ] || return 1
         printf '%s\n' "$_cz_ra" > "$_cz_sys/queue/read_ahead_kb" 2>/dev/null || return 1
     fi
-    printf '%s\n' "$_cz_bytes" > "$_cz_sys/disksize" 2>/dev/null || return 1
+    [ "$_cz_keep" = 1 ] || printf '%s\n' "$_cz_bytes" > "$_cz_sys/disksize" 2>/dev/null || return 1
     _cz_rb=""; IFS= read -r _cz_rb < "$_cz_sys/disksize" 2>/dev/null || return 1
     [ "$_cz_rb" = "$_cz_bytes" ] || return 1
     tool 8 mkswap "$_cz_dev" >/dev/null 2>&1 || return 1
