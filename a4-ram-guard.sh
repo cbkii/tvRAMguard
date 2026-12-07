@@ -666,7 +666,7 @@ memory_scan_file() {
     fi
     [ -n "$_msf_moddir" ] || return 0
     for _msf_ref in $(memory_helper_refs "$_msf_file"); do
-        _msf_ref_cert=${_msf_ref%%|*}; _msf_rel=${_msf_ref#*|}
+        _msf_ref_cert=${_msf_ref%%'|'*}; _msf_rel=${_msf_ref#*'|'}
         [ -n "$_msf_rel" ] || continue
         case "$_msf_rel" in ..|../*|*/../*|*/..) memory_conflict_add POSSIBLE_WRITER "module=$_msf_id file=$_msf_label helper=$_msf_rel reason=outside_module"; continue ;; esac
         _msf_child="$_msf_moddir/$_msf_rel"
@@ -1190,7 +1190,7 @@ zram_identity_ok() {
     [ "$_zi_kernel" = "$(uname -r 2>/dev/null)" ] &&
     [ "$_zi_build" = "$(getprop ro.build.fingerprint 2>/dev/null)" ] &&
     [ "$_zi_device" = "$(getprop ro.product.device 2>/dev/null)" ] &&
-    [ "$_zi_product" = "$(getprop ro.product.name 2>/dev/null)"
+    [ "$_zi_product" = "$(getprop ro.product.name 2>/dev/null)" ]
 }
 
 augment_zram_baseline() {
@@ -1379,7 +1379,9 @@ verify_zram_configuration() {
     discover_active_zram || return 1
     [ "$ZR_DEV" = "$_vzc_dev" ] || return 1
     _vzc_expect_kb=$((_vzc_bytes / 1024))
-    [ "$ZR_SIZE_KB" -eq "$_vzc_expect_kb" ] 2>/dev/null || return 1
+    # /proc/swaps excludes the one-page swap header (e.g. 524284 for a 524288 KiB disksize); disksize itself is
+    # read back exactly by configure_zram, so accept at most one 4 KiB page of difference here.
+    [ "$ZR_SIZE_KB" -le "$_vzc_expect_kb" ] 2>/dev/null && [ "$ZR_SIZE_KB" -ge $((_vzc_expect_kb - 4)) ] 2>/dev/null || return 1
     if is_int "$_vzc_prio"; then [ "$ZR_PRIO" = "$_vzc_prio" ] || return 1; fi
     if [ -n "$_vzc_algo" ]; then selected_algo "$_vzc_sys"; [ "$SELECTED_ALGO" = "$_vzc_algo" ] || return 1; fi
     if [ -n "$_vzc_ra" ]; then zram_read_ahead "$_vzc_sys" || return 1; [ "$ZRAM_READ_AHEAD_KB" = "$_vzc_ra" ] || return 1; fi
@@ -1486,10 +1488,19 @@ zram_health() {
 
 
 any_heavy_running() {
+    # A heavy app counts as running unless every process is cached (oom_score_adj >= 900),
+    # e.g. Stremio spawned only by its home-channel BootReceiver. Unreadable/negative adj fails safe.
     for _p in $HEAVY_PACKAGES; do
-        pidof "$_p" >/dev/null 2>&1 && return 0
-        find_busybox >/dev/null 2>&1 || true
-        [ -n "$BB" ] && "$BB" pidof "$_p" >/dev/null 2>&1 && return 0
+        _ahr_pids=$(pidof "$_p" 2>/dev/null)
+        if [ -z "$_ahr_pids" ]; then
+            find_busybox >/dev/null 2>&1 || true
+            [ -n "$BB" ] && _ahr_pids=$("$BB" pidof "$_p" 2>/dev/null)
+        fi
+        for _ahr_pid in $_ahr_pids; do
+            _ahr_adj=""; read -r _ahr_adj < "/proc/$_ahr_pid/oom_score_adj" 2>/dev/null || true
+            is_uint "$_ahr_adj" || return 0
+            [ "$_ahr_adj" -ge 900 ] || return 0
+        done
     done
     return 1
 }
@@ -1778,7 +1789,21 @@ boot_actions() {
     fi
     if [ "$ZRAM_RESIZE_AT_BOOT_MB" -ne 0 ] 2>/dev/null; then
         say "boot-action: configured ZRAM resize target=${ZRAM_RESIZE_AT_BOOT_MB}MiB"
-        zram_resize "$ZRAM_RESIZE_AT_BOOT_MB" boot || _ba_rc=1
+        # Heavy apps' boot receivers (e.g. Stremio home channels, adj=100) are briefly non-cached right after
+        # boot: retry only heavy-app refusals, bounded to 6 x 5 s, logging what blocked each attempt.
+        _ba_try=0
+        while :; do
+            zram_resize "$ZRAM_RESIZE_AT_BOOT_MB" boot; _ba_zr=$?
+            [ "$_ba_zr" -eq 0 ] && break
+            if [ "$_ba_zr" -eq 2 ] && [ "$_ba_try" -lt 6 ] && any_heavy_running; then
+                _ba_try=$((_ba_try + 1)); _ba_why=""
+                for _ba_p in $HEAVY_PACKAGES; do for _ba_pid in $(pidof "$_ba_p" 2>/dev/null); do
+                    _ba_why="$_ba_why $_ba_p:$_ba_pid:adj=$(cat "/proc/$_ba_pid/oom_score_adj" 2>/dev/null)"; done; done
+                say "boot-action: heavy app active (${_ba_why# }); retry $_ba_try/6 in 5s"
+                sleep 5; continue
+            fi
+            _ba_rc=1; break
+        done
     fi
     if [ "$AUTO_TUNE_ZRAM" != 1 ] && [ "$ZRAM_RESIZE_AT_BOOT_MB" -eq 0 ] 2>/dev/null; then
         say "boot-actions: none configured"
