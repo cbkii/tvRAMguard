@@ -1221,6 +1221,15 @@ write_entry_status() {
 
 service_entry() {
     ensure_dirs || return 1
+    # Magisk on the A4 runs each module's service.sh twice per boot (~80 ms apart). Two concurrent boot-action
+    # runs race on the ZRAM transaction file, so only the first service-entry of this boot may continue.
+    _se_bid=""; read -r _se_bid < /proc/sys/kernel/random/boot_id 2>/dev/null || true
+    if [ -n "$_se_bid" ]; then
+        mkdir "$BASE/service-entry.$_se_bid.lock" 2>/dev/null || return 0
+        for _se_old in "$BASE"/service-entry.*.lock; do
+            [ "$_se_old" = "$BASE/service-entry.$_se_bid.lock" ] || rmdir "$_se_old" 2>/dev/null || true
+        done
+    fi
     find_busybox || true
     apply_low_priority
 
